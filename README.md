@@ -58,7 +58,7 @@
 7. 文字コードを確かめる: `python ~/.claude/scripts/check-encoding.py ~/.claude/scripts ~/.claude/hooks ~/.claude/skills --quiet`（展開ツールによっては改行コードが変わる。問題があれば `--fix` で直る）
 8. フックを試す: `python ~/.claude/skills/hook-test/scripts/hook_test.py ~/.claude/hooks/bash-guard.py --event PreToolUse --set tool_input.command="kubectl --context prod get pods"` で `permissionDecision='ask'` が返れば正常
 
-## 推奨する外部スキル（同梱していない）
+## 推奨する外部スキル・フック（同梱していない）
 
 必要に応じて、それぞれの原典から導入する。ライセンスは 2026-11-18 時点で GitHub に登録されていたもの。
 
@@ -68,6 +68,7 @@
 | 多数ファイルの一括処理をスクリプトで完結させる | [mhattingpete/claude-skills-marketplace](https://github.com/mhattingpete/claude-skills-marketplace) | Apache-2.0 |
 | 日本語の文章を、執筆意図と文機能を記録しながら一文ずつ書く（tsuzuri） | [MaryCache/tsuzuri](https://github.com/MaryCache/tsuzuri) | MIT（2026-11-25 に確認） |
 | AI が書いた日本語を推敲する（yomiyasu） | [nanaism/yomiyasu](https://github.com/nanaism/yomiyasu) | MIT |
+| 応答が英語に切り替わったら日本語で書き直させる Stop / PreToolUse フック（japanese-guard） | [minorun365/claude-code-japanese-guard](https://github.com/minorun365/claude-code-japanese-guard) | Apache-2.0（2026-12-10 に確認） |
 
 tsuzuri と yomiyasu は [Skills CLI](https://github.com/vercel-labs/skills) で導入できる（Node.js が必要。`-g` はユーザーレベル、`-a claude-code` は Claude Code だけに入れる指定）。
 
@@ -79,3 +80,46 @@ npx skills add nanaism/yomiyasu@yomiyasu -g -a claude-code
 導入の前に、原典の `SKILL.md` と `scripts/` を読み、自動実行や外部送信をするコードが無いか確かめる。更新は `npx skills update`。
 
 Skills CLI は導入のたびに匿名の利用統計を送り、公開リポジトリのスキルにはセキュリティ監査の問い合わせもする。止めるときは、ユーザー環境変数に `DISABLE_TELEMETRY=1`（または `DO_NOT_TRACK=1`）を設定する。セキュリティ監査の問い合わせも止まるので、その分、導入前に自分でコードを読む。Windows では `[Environment]::SetEnvironmentVariable('DISABLE_TELEMETRY', '1', 'User')` で設定し、ターミナルを開き直すと有効になる。
+
+### japanese-guard の導入（ユーザーレベル）
+
+ターンの終わりに本文の英字と日本語の文字数を数え、英字が日本語の 3 倍を超えていたら終了を止めて日本語で書き直させる（差し戻しは 1 ターン 1 回）。Python 3 の標準ライブラリだけで動き、外部送信やサブプロセスの起動は無い（2026-12-10、コミット `4434ef4` で確認）。手順は原典の README と同じだが、Windows では次の 2 点を変える。
+
+- **`python -X utf8` で起動する**: 原典は stdin / stdout を既定の文字コードで扱う。Windows で UTF-8 モードが無効だと cp932 で読み書きし、差し戻しの理由文が化ける。スクリプトは改変せず、起動のオプションで UTF-8 にする
+- **コマンドに `python` を付ける**: Windows では shebang と実行権限が効かない
+
+1. 原典を取得して中身を読み、スクリプトを置く
+
+   ```sh
+   git clone --depth 1 https://github.com/minorun365/claude-code-japanese-guard.git <作業用ディレクトリ>/japanese-guard
+   cp <作業用ディレクトリ>/japanese-guard/hooks/japanese-guard.py ~/.claude/hooks/
+   python ~/.claude/scripts/check-encoding.py ~/.claude/hooks/japanese-guard.py
+   ```
+
+2. **スクリプトを置いてから** `~/.claude/settings.json` に登録する。スクリプトが無いまま登録すると、`python` が終了コード 2 で終わり、Stop フックとして応答の終了を止めてしまう。既存の配列に 1 件ずつ足す（同じ `command` があれば足さない）
+
+   `hooks.Stop` に足す設定:
+
+   ```json
+   { "hooks": [ { "type": "command", "command": "python -X utf8 \"$HOME/.claude/hooks/japanese-guard.py\"", "timeout": 30 } ] }
+   ```
+
+   `hooks.PreToolUse` に足す設定（デスクトップアプリの「次の一手」の箱を、画面に出る前に止める。matcher はこのまま使う）:
+
+   ```json
+   { "matcher": "mcp__.*__wrap_up", "hooks": [ { "type": "command", "command": "python -X utf8 \"$HOME/.claude/hooks/japanese-guard.py\"", "timeout": 30 } ] }
+   ```
+
+3. 確かめる。英語の応答で `"decision": "block"` と日本語の理由文が返れば正常
+
+   ```sh
+   python -c "import json,os;json.load(open(os.path.expanduser('~/.claude/settings.json'),encoding='utf-8'));print('OK')"
+   echo '{}' | python -X utf8 "$HOME/.claude/hooks/japanese-guard.py" && echo OK
+   printf '%s' '{"hook_event_name":"Stop","last_assistant_message":"This is a long English answer that should be blocked."}' | python -X utf8 "$HOME/.claude/hooks/japanese-guard.py"
+   ```
+
+   原典のテストは `PYTHONUTF8=1 python <作業用ディレクトリ>/japanese-guard/tests/test_japanese_guard.py` で流せる（子プロセスにも UTF-8 モードを引き継ぐため、`-X utf8` ではなく環境変数で指定する）
+
+4. 新しく開いたセッションから有効になる。`claude -p` など人が読まない出力を作るときは、環境変数 `JAPANESE_GUARD_DISABLE=1` で止める
+
+プロジェクト単位で入れる PowerShell 移植版は、[yzkn/skills](https://github.com/yzkn/skills) の `packages/claude-hook-japanese-guard` にある。両方を入れると判定が二重になるので、どちらか一方にする。
